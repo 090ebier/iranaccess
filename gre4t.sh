@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # Enhanced GRE Tunnel Configuration Script for Iran/Kharej Servers
-# Version: 5.2 - Added MSS Clamping, RP Filter, and Sysctl Optimization
+# Version: 5.3 - MSS Clamping now also covers INPUT/OUTPUT (local-terminated
+#                connections such as Rathole/Backhaul that don't traverse FORWARD),
+#                RP Filter, and Sysctl Optimization
 
 set -e
 
@@ -150,6 +152,8 @@ ask_mss_clamping() {
     echo -e "${CYAN}TCP MSS Clamping Configuration${NC}" >&2
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
     echo -e "${YELLOW}MSS clamping helps prevent fragmentation issues in GRE tunnels${NC}" >&2
+    echo -e "${YELLOW}Also covers services that terminate directly on this server${NC}" >&2
+    echo -e "${YELLOW}(e.g. Rathole/Backhaul binding to the tunnel IP) via INPUT/OUTPUT${NC}" >&2
     echo -e "${YELLOW}Recommended for better performance and stability${NC}" >&2
     echo "" >&2
     
@@ -175,24 +179,68 @@ ask_mss_clamping() {
     fi
 }
 
-# Apply MSS clamping rules
-apply_mss_clamping() {
-    local tunnel_name=$1
-    local mss_value=$2
+# Ensure a single, global INPUT/OUTPUT MSS clamp rule exists.
+# These two rules are NOT tied to any specific tunnel interface (they apply
+# to all local-terminated TCP, e.g. Rathole/Backhaul bound to a tunnel IP),
+# so unlike FORWARD they must exist only ONCE system-wide, no matter how
+# many tunnels are configured. This function is idempotent: it checks for
+# an existing rule with the given MSS value before adding one, so calling
+# it once per tunnel never produces duplicates.
+ensure_global_mss_rules() {
+    local mss_value=$1
+    local tag="mss-global-${mss_value}"
     
-    if [[ "$mss_value" != "0" && -n "$mss_value" ]]; then
-        iptables -t mangle -A FORWARD -o "$tunnel_name" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value"
-        iptables -t mangle -A FORWARD -i "$tunnel_name" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value"
-        echo -e "${GREEN}✓ MSS clamping enabled with value: $mss_value${NC}"
+    if ! iptables -t mangle -C INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag" 2>/dev/null; then
+        iptables -t mangle -A INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag"
+    fi
+    if ! iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag" 2>/dev/null; then
+        iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag"
     fi
 }
 
-# Remove MSS clamping rules
-remove_mss_clamping() {
+# Apply MSS clamping rules
+# FORWARD rules are per-tunnel (tied to the tunnel interface via -i/-o) and
+# tagged with the tunnel id so they can be removed individually.
+# INPUT/OUTPUT rules are global (see ensure_global_mss_rules) and cover
+# traffic terminated locally, e.g. Rathole/Backhaul bound directly to the
+# tunnel IP, which never traverses FORWARD.
+apply_mss_clamping() {
     local tunnel_name=$1
+    local mss_value=$2
+    local tunnel_id=$3
+    local tag="mss-${tunnel_id}"
     
-    iptables-save -t mangle | grep "$tunnel_name" | grep TCPMSS | while read -r rule; do
-        iptables -t mangle -D ${rule#-A } 2>/dev/null || true
+    if [[ "$mss_value" != "0" && -n "$mss_value" ]]; then
+        iptables -t mangle -A FORWARD -o "$tunnel_name" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag"
+        iptables -t mangle -A FORWARD -i "$tunnel_name" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_value" -m comment --comment "$tag"
+        ensure_global_mss_rules "$mss_value"
+        echo -e "${GREEN}✓ MSS clamping enabled with value: $mss_value (FORWARD per-tunnel + global INPUT/OUTPUT)${NC}"
+    fi
+}
+
+# Remove MSS clamping rules by comment tag (safe across multiple tunnels)
+# Only removes the per-tunnel FORWARD rules for this tunnel id.
+# The global INPUT/OUTPUT rules are intentionally left untouched here,
+# since other tunnels may still rely on them; use
+# remove_global_mss_rules explicitly if you really want them gone.
+remove_mss_clamping() {
+    local tunnel_id=$1
+    local tag="mss-${tunnel_id}"
+    
+    iptables-save -t mangle | grep -F -- "--comment $tag" | grep -- "-A FORWARD " | sed 's/^-A/-D/' | while read -r rule; do
+        iptables -t mangle $rule 2>/dev/null || true
+    done
+}
+
+# Remove the global INPUT/OUTPUT MSS rules for a given MSS value.
+# Only call this when you are sure no other tunnel needs them (e.g. from
+# "Remove All Tunnels", or a dedicated cleanup option).
+remove_global_mss_rules() {
+    local mss_value=$1
+    local tag="mss-global-${mss_value}"
+    
+    iptables-save -t mangle | grep -F -- "--comment $tag" | sed 's/^-A/-D/' | while read -r rule; do
+        iptables -t mangle $rule 2>/dev/null || true
     done
 }
 
@@ -213,8 +261,8 @@ cleanup_tunnel() {
     
     echo -e "${YELLOW}Cleaning up tunnel $tunnel_id...${NC}"
     
-    # Remove MSS clamping rules
-    remove_mss_clamping "$tunnel_name"
+    # Remove MSS clamping rules (FORWARD + INPUT/OUTPUT, tagged by tunnel id)
+    remove_mss_clamping "$tunnel_id"
     
     # Remove tunnel interface
     if ip link show "$tunnel_name" &>/dev/null; then
@@ -223,7 +271,7 @@ cleanup_tunnel() {
         echo "✓ Removed tunnel interface $tunnel_name"
     fi
     
-    # Remove iptables rules for this tunnel
+    # Remove iptables rules for this tunnel (NAT/FORWARD ACCEPT rules tied to the interface name)
     iptables-save | grep -v "$tunnel_name" | iptables-restore 2>/dev/null || true
     echo "✓ Cleaned iptables rules for tunnel $tunnel_id"
 }
@@ -330,10 +378,22 @@ iptables -t nat -A POSTROUTING -o $TUNNEL_NAME -j MASQUERADE
 iptables -A FORWARD -i $TUNNEL_NAME -j ACCEPT
 iptables -A FORWARD -o $TUNNEL_NAME -j ACCEPT
 
-# Apply MSS clamping if enabled
+# Apply MSS clamping if enabled.
+# FORWARD covers traffic actually routed through this box (per-tunnel rule).
+# INPUT/OUTPUT covers services that terminate locally on the tunnel IP
+# (e.g. Rathole/Backhaul binding to 172.16.x.x) which never hits FORWARD.
+# INPUT/OUTPUT rules are global (not tied to this tunnel), so we check for
+# an existing rule with the same MSS value before adding one, to avoid
+# duplicate rules when multiple tunnels share the same MSS value.
 if [[ "$MSS_VALUE" != "0" && -n "$MSS_VALUE" ]]; then
-    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
-    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
+    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    if ! iptables -t mangle -C INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
+    if ! iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
 fi
 
 echo "GRE tunnel TUNNELID configured successfully on Iran server"
@@ -349,9 +409,11 @@ EOFSCRIPT
 #!/bin/bash
 source $CONFIG_DIR/tunnel-${tunnel_id}.conf
 
-# Remove MSS clamping rules
-iptables-save -t mangle | grep "\$TUNNEL_NAME" | grep TCPMSS | while read -r rule; do
-    iptables -t mangle -D \${rule#-A } 2>/dev/null || true
+# Remove this tunnel's per-tunnel FORWARD MSS rules only.
+# The global INPUT/OUTPUT MSS rules (tag "mss-global-<value>") are left
+# untouched here since other tunnels may still rely on them.
+iptables-save -t mangle | grep -F -- "--comment mss-${tunnel_id}" | grep -- "-A FORWARD " | sed 's/^-A/-D/' | while read -r rule; do
+    iptables -t mangle \$rule 2>/dev/null || true
 done
 
 ip link set \$TUNNEL_NAME down 2>/dev/null || true
@@ -381,7 +443,7 @@ EOF
     echo -e "Tunnel IP (Kharej): $tunnel_ip.2"
     echo -e "Forwarded Ports: $ports"
     if [[ "$mss_value" != "0" ]]; then
-        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value)"
+        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value, FORWARD+INPUT/OUTPUT)"
     else
         echo -e "MSS Clamping: ${YELLOW}Disabled${NC}"
     fi
@@ -497,10 +559,19 @@ ip route add TUNNELSUBNET.0/30 dev $TUNNEL_NAME 2>/dev/null || true
 iptables -A FORWARD -i $TUNNEL_NAME -j ACCEPT
 iptables -A FORWARD -o $TUNNEL_NAME -j ACCEPT
 
-# Apply MSS clamping if enabled
+# Apply MSS clamping if enabled.
+# FORWARD covers traffic actually routed through this box.
+# INPUT/OUTPUT covers services that terminate locally on the tunnel IP
+# (e.g. Rathole/Backhaul binding to 172.16.x.x) which never hits FORWARD.
 if [[ "$MSS_VALUE" != "0" && -n "$MSS_VALUE" ]]; then
-    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
-    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
+    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    if ! iptables -t mangle -C INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
+    if ! iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
 fi
 
 echo "GRE tunnel TUNNELID configured successfully on Kharej server"
@@ -516,9 +587,11 @@ EOFSCRIPT
 #!/bin/bash
 source $CONFIG_DIR/tunnel-${tunnel_id}.conf
 
-# Remove MSS clamping rules
-iptables-save -t mangle | grep "\$TUNNEL_NAME" | grep TCPMSS | while read -r rule; do
-    iptables -t mangle -D \${rule#-A } 2>/dev/null || true
+# Remove this tunnel's per-tunnel FORWARD MSS rules only.
+# The global INPUT/OUTPUT MSS rules (tag "mss-global-<value>") are left
+# untouched here since other tunnels may still rely on them.
+iptables-save -t mangle | grep -F -- "--comment mss-${tunnel_id}" | grep -- "-A FORWARD " | sed 's/^-A/-D/' | while read -r rule; do
+    iptables -t mangle \$rule 2>/dev/null || true
 done
 
 ip link set \$TUNNEL_NAME down 2>/dev/null || true
@@ -544,7 +617,7 @@ EOF
     echo -e "Tunnel IP (Iran): $tunnel_ip.1"
     echo -e "Tunnel IP (Kharej): $tunnel_ip.2"
     if [[ "$mss_value" != "0" ]]; then
-        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value)"
+        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value, FORWARD+INPUT/OUTPUT)"
     else
         echo -e "MSS Clamping: ${YELLOW}Disabled${NC}"
     fi
@@ -621,10 +694,19 @@ iptables -t nat -A POSTROUTING -o $TUNNEL_NAME -j MASQUERADE
 iptables -A FORWARD -i $TUNNEL_NAME -j ACCEPT
 iptables -A FORWARD -o $TUNNEL_NAME -j ACCEPT
 
-# Apply MSS clamping if enabled
+# Apply MSS clamping if enabled.
+# FORWARD covers traffic actually routed through this box.
+# INPUT/OUTPUT covers services that terminate locally on the tunnel IP
+# (e.g. Rathole/Backhaul binding to 172.17.x.x) which never hits FORWARD.
 if [[ "$MSS_VALUE" != "0" && -n "$MSS_VALUE" ]]; then
-    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
-    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE
+    iptables -t mangle -A FORWARD -o $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    iptables -t mangle -A FORWARD -i $TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-TUNNELID"
+    if ! iptables -t mangle -C INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
+    if ! iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss $MSS_VALUE -m comment --comment "mss-global-$MSS_VALUE"
+    fi
 fi
 
 echo "GRE Kharej-to-Kharej tunnel TUNNELID configured successfully (Source)"
@@ -640,9 +722,11 @@ EOFSCRIPT
 #!/bin/bash
 source $CONFIG_DIR/tunnel-${tunnel_id}.conf
 
-# Remove MSS clamping rules
-iptables-save -t mangle | grep "\$TUNNEL_NAME" | grep TCPMSS | while read -r rule; do
-    iptables -t mangle -D \${rule#-A } 2>/dev/null || true
+# Remove this tunnel's per-tunnel FORWARD MSS rules only.
+# The global INPUT/OUTPUT MSS rules (tag "mss-global-<value>") are left
+# untouched here since other tunnels may still rely on them.
+iptables-save -t mangle | grep -F -- "--comment mss-${tunnel_id}" | grep -- "-A FORWARD " | sed 's/^-A/-D/' | while read -r rule; do
+    iptables -t mangle \$rule 2>/dev/null || true
 done
 
 ip link set \$TUNNEL_NAME down 2>/dev/null || true
@@ -672,7 +756,7 @@ EOF
     echo -e "Tunnel IP (Kharej2): $tunnel_ip.2"
     echo -e "Forwarded Ports: $ports"
     if [[ "$mss_value" != "0" ]]; then
-        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value)"
+        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value, FORWARD+INPUT/OUTPUT)"
     else
         echo -e "MSS Clamping: ${YELLOW}Disabled${NC}"
     fi
@@ -753,10 +837,19 @@ ip route add $tunnel_ip.0/30 dev \$TUNNEL_NAME 2>/dev/null || true
 iptables -A FORWARD -i \$TUNNEL_NAME -j ACCEPT
 iptables -A FORWARD -o \$TUNNEL_NAME -j ACCEPT
 
-# Apply MSS clamping if enabled
+# Apply MSS clamping if enabled.
+# FORWARD covers traffic actually routed through this box.
+# INPUT/OUTPUT covers services that terminate locally on the tunnel IP
+# (e.g. Rathole/Backhaul binding to 172.17.x.x) which never hits FORWARD.
 if [[ "\$MSS_VALUE" != "0" && -n "\$MSS_VALUE" ]]; then
-    iptables -t mangle -A FORWARD -o \$TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE
-    iptables -t mangle -A FORWARD -i \$TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE
+    iptables -t mangle -A FORWARD -o \$TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-$tunnel_id"
+    iptables -t mangle -A FORWARD -i \$TUNNEL_NAME -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-$tunnel_id"
+    if ! iptables -t mangle -C INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-global-\$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A INPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-global-\$MSS_VALUE"
+    fi
+    if ! iptables -t mangle -C OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-global-\$MSS_VALUE" 2>/dev/null; then
+        iptables -t mangle -A OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss \$MSS_VALUE -m comment --comment "mss-global-\$MSS_VALUE"
+    fi
 fi
 
 echo "GRE Kharej-to-Kharej tunnel $tunnel_id configured successfully (Destination)"
@@ -767,9 +860,11 @@ EOF
 #!/bin/bash
 source $CONFIG_DIR/tunnel-${tunnel_id}.conf
 
-# Remove MSS clamping rules
-iptables-save -t mangle | grep "\$TUNNEL_NAME" | grep TCPMSS | while read -r rule; do
-    iptables -t mangle -D \${rule#-A } 2>/dev/null || true
+# Remove this tunnel's per-tunnel FORWARD MSS rules only.
+# The global INPUT/OUTPUT MSS rules (tag "mss-global-<value>") are left
+# untouched here since other tunnels may still rely on them.
+iptables-save -t mangle | grep -F -- "--comment mss-${tunnel_id}" | grep -- "-A FORWARD " | sed 's/^-A/-D/' | while read -r rule; do
+    iptables -t mangle \$rule 2>/dev/null || true
 done
 
 ip link set \$TUNNEL_NAME down 2>/dev/null || true
@@ -795,7 +890,7 @@ EOF
     echo -e "Tunnel IP (Kharej1): $tunnel_ip.1"
     echo -e "Tunnel IP (Kharej2): $tunnel_ip.2"
     if [[ "$mss_value" != "0" ]]; then
-        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value)"
+        echo -e "MSS Clamping: ${GREEN}Enabled${NC} (value: $mss_value, FORWARD+INPUT/OUTPUT)"
     else
         echo -e "MSS Clamping: ${YELLOW}Disabled${NC}"
     fi
@@ -914,7 +1009,7 @@ show_all_tunnels() {
             [[ -n "$PORTS" ]] && echo -e "  Forwarded Ports: $PORTS"
             
             if [[ -n "$MSS_VALUE" && "$MSS_VALUE" != "0" ]]; then
-                echo -e "  MSS Clamping: ${GREEN}Enabled${NC} ($MSS_VALUE)"
+                echo -e "  MSS Clamping: ${GREEN}Enabled${NC} ($MSS_VALUE, FORWARD+INPUT/OUTPUT)"
             else
                 echo -e "  MSS Clamping: ${YELLOW}Disabled${NC}"
             fi
@@ -965,7 +1060,7 @@ show_all_tunnels() {
             [[ -n "$PORTS" ]] && echo -e "  Forwarded Ports: $PORTS"
             
             if [[ -n "$MSS_VALUE" && "$MSS_VALUE" != "0" ]]; then
-                echo -e "  MSS Clamping: ${GREEN}Enabled${NC} ($MSS_VALUE)"
+                echo -e "  MSS Clamping: ${GREEN}Enabled${NC} ($MSS_VALUE, FORWARD+INPUT/OUTPUT)"
             else
                 echo -e "  MSS Clamping: ${YELLOW}Disabled${NC}"
             fi
@@ -1056,9 +1151,17 @@ remove_all_tunnels() {
     
     echo -e "${YELLOW}Removing all tunnels...${NC}"
     
+    # Collect distinct MSS values in use before we delete the config files,
+    # so we can clean up the global INPUT/OUTPUT rules afterwards.
+    local mss_values_seen=""
+    
     for config_file in "$CONFIG_DIR"/tunnel-*.conf; do
         if [[ -f "$config_file" ]]; then
             source "$config_file"
+            
+            if [[ -n "$MSS_VALUE" && "$MSS_VALUE" != "0" ]]; then
+                mss_values_seen="$mss_values_seen $MSS_VALUE"
+            fi
             
             systemctl stop "gre-tunnel-$TUNNEL_ID.service" 2>/dev/null || true
             systemctl disable "gre-tunnel-$TUNNEL_ID.service" 2>/dev/null || true
@@ -1072,6 +1175,12 @@ remove_all_tunnels() {
         fi
     done
     
+    # Now that every tunnel is gone, no tunnel can still need the global
+    # INPUT/OUTPUT MSS rules, so it's safe to remove them too.
+    for mss_val in $(echo "$mss_values_seen" | tr ' ' '\n' | sort -u); do
+        [[ -n "$mss_val" ]] && remove_global_mss_rules "$mss_val" && echo "✓ Removed global MSS rule for value $mss_val"
+    done
+    
     systemctl daemon-reload
     echo -e "${GREEN}✓ All tunnels removed${NC}"
     read -p "Press Enter to continue..."
@@ -1082,8 +1191,9 @@ main_menu() {
     while true; do
         clear
         echo -e "${GREEN}╔════════════════════════════════════════╗${NC}"
-        echo -e "${GREEN}║   GRE Tunnel Manager v5.2              ║${NC}"
-        echo -e "${GREEN}║   MSS + RP Filter + Sysctl Optimize    ║${NC}"
+        echo -e "${GREEN}║   GRE Tunnel Manager v5.3              ║${NC}"
+        echo -e "${GREEN}║   MSS (FORWARD+INPUT/OUTPUT) + RP +    ║${NC}"
+        echo -e "${GREEN}║   Sysctl Optimize                      ║${NC}"
         echo -e "${GREEN}╚════════════════════════════════════════╝${NC}"
         echo ""
         echo -e "${BLUE}Iran Server Options:${NC}"
@@ -1107,7 +1217,8 @@ main_menu() {
         echo "  0) Exit"
         echo ""
         echo -e "${YELLOW}Features:${NC}"
-        echo -e "  • ${GREEN}MSS Clamping:${NC} Prevent fragmentation (default: 1360)"
+        echo -e "  • ${GREEN}MSS Clamping:${NC} FORWARD + INPUT/OUTPUT (default: 1360)"
+        echo -e "    ${CYAN}(also fixes local-terminated services like Rathole/Backhaul)${NC}"
         echo -e "  • ${GREEN}RP Filter:${NC} Auto-disabled for tunnels"
         echo -e "  • ${GREEN}Sysctl Optimize:${NC} System-wide network tuning"
         echo ""
