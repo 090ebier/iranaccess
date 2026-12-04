@@ -454,7 +454,7 @@ auto_mode() {
   if [ "$TOTAL_RAM" -lt 2048 ]; then
       LEVEL="LOW"
       memory_limit="1024M"; post_max_size="256M"; upload_max_filesize="256M"
-      max_execution_time="300"; max_input_time="400"; max_input_vars="8000"
+      max_execution_time="300"; max_input_time="300"; max_input_vars="8000"
       max_file_uploads="100"; default_socket_timeout="180"; session_gc_maxlifetime="14400"
   elif [ "$TOTAL_RAM" -lt 8192 ]; then
       LEVEL="MEDIUM"
@@ -463,8 +463,8 @@ auto_mode() {
       max_file_uploads="200"; default_socket_timeout="240"; session_gc_maxlifetime="21600"
   else
       LEVEL="HIGH"
-      memory_limit="2048M"; post_max_size="768M"; upload_max_filesize="768M"
-      max_execution_time="300"; max_input_time="500"; max_input_vars="20000"
+      memory_limit="2048M"; post_max_size="1024M"; upload_max_filesize="1024M"
+      max_execution_time="300"; max_input_time="500"; max_input_vars="15000"
       max_file_uploads="300"; default_socket_timeout="300"; session_gc_maxlifetime="28800"
   fi
   echo -e "${CYAN}Auto Mode selected:${RESET} ${LEVEL} tuning applied."
