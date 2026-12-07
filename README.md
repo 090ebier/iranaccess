@@ -2,7 +2,8 @@
 
 PHP, LiteSpeed (lsws) and MySQL/MariaDB tuning, plus a backup/rollback manager, for servers that keep PHP under `/usr/local/php*/`.
 
-Evolved from *Smart PHP Auto Tuner v6.0* (author: Abolfazl Erfani).
+Evolved from *php-tuner.sh* (author: Abolfazl Erfani).
+https://github.com/090ebier/iranacces
 
 > **Status:** v7.0 has 3 menus. **Database tuning is marked beta** and is expected to change as the script grows.
 

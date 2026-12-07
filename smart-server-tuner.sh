@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
 # Smart Server Auto Tuner v7.0
-# Based on: Smart PHP Auto Tuner v6.0 by Abolfazl Erfani
+# Based on: php-tuner.sh v6.0 by Abolfazl Erfani
 # https://github.com/090ebier/iranaccess
 #
 # Menus:
